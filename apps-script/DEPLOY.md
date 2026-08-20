@@ -1,3 +1,9 @@
+> ⚠️ **Legacy / Deprecated.** The live app now uses Supabase PostgreSQL - see
+> [../MIGRATION.md](../MIGRATION.md) and [../supabase/schema.sql](../supabase/schema.sql).
+> This Apps Script Web App is kept running only as a **backup / migration data
+> source** (the migration script reads from it) until the Supabase migration
+> is fully verified. Do not point the frontend at this URL again after that.
+
 # Google Sheet ke Database Banano - Deployment Guide
 
 Ei guide follow korle apnar app er "database" hobe ekta Google Sheet. Notun user create korle sheet e ekta row add hobe, edit/status-toggle korle sheet update hobe, ar Admin Dashboard shob shomoy sheet theke live data dekhabe.

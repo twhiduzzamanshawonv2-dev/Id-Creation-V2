@@ -11,6 +11,9 @@
   
   <!-- SheetJS Library CDN for Client-Side Excel (.xlsx) Export -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+  <!-- Supabase JS SDK CDN (database + storage client) -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
 </head>
 <body>
 
@@ -491,6 +494,13 @@
           </table>
         </div>
 
+        <!-- Pagination Controls -->
+        <div id="paginationBar" class="pagination-bar">
+          <button type="button" id="btnPrevPage" class="btn btn-outline btn-sm">&laquo; Previous</button>
+          <div id="paginationPages" class="pagination-pages"></div>
+          <button type="button" id="btnNextPage" class="btn btn-outline btn-sm">Next &raquo;</button>
+        </div>
+
       </div>
     </section>
 
@@ -531,18 +541,6 @@
           <div id="designationsConfigList" class="chips-container">
             <!-- Designation chips dynamically populated (read-only) -->
           </div>
-        </div>
-
-        <!-- System Reset Option -->
-        <div class="form-card" style="border-color: #fca5a5;">
-          <div class="card-header-box">
-            <div class="card-step-badge" style="background: var(--danger-light); color: var(--danger);">Reset</div>
-            <h3>Data Maintenance</h3>
-          </div>
-          <p class="text-muted" style="margin-bottom: 1rem;">Reset application data back to default sample records and clean storage state.</p>
-          <button type="button" id="btnResetAllData" class="btn btn-outline" style="border-color: var(--danger); color: var(--danger);">
-            ⚠️ Reset All Data to Initial Defaults
-          </button>
         </div>
 
       </div>
@@ -676,6 +674,10 @@
   <script src="js/bd-locations.js"></script>
   <script src="js/validation.js"></script>
   <script src="js/multiselect.js"></script>
+  <!-- Copy js/config.example.js to js/config.js and fill in your Supabase project URL/anon key -->
+  <script src="js/config.js"></script>
+  <script src="js/supabase-client.js"></script>
+  <script src="js/db-service.js"></script>
   <script src="js/storage.js"></script>
   <script src="js/app.js"></script>
 </body>

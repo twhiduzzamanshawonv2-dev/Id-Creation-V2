@@ -1,4 +1,10 @@
 /**
+ * LEGACY / DEPRECATED - kept only as a backup data source for the one-time
+ * Supabase migration (see ../migration/migrate.js, which reads from this
+ * Web App's GET endpoint). The live app no longer calls this script - see
+ * ../MIGRATION.md and ../supabase/schema.sql for the current architecture.
+ * Keep this deployment running (unchanged) until the migration is verified.
+ * -----------------------------------------------------------------------
  * Google Apps Script Backend - User Account Creation System
  * -----------------------------------------------------------------------
  * This script turns a Google Sheet into the live database for the app.

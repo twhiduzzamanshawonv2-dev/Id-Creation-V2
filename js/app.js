@@ -60,6 +60,31 @@ document.addEventListener('DOMContentLoaded', async () => {
   // to nobody. Designation and Role are always kept identical, so this maps by Designation.
   const REPORT_TO_TARGET_DESIGNATION = { BP: 'Supervisor', Supervisor: 'FC' };
 
+  // Some required fields are backed by a hidden input (dob, reportTo, and the multi-select
+  // location fields) - the visual (border/icon color) feedback needs to land on the control
+  // the user actually sees, not the hidden value holder. Declared up-front (not inline in
+  // Section 6 below) so it's already initialized by the time switchTab('create-user) at the
+  // bottom of this file synchronously calls into validateFieldInline on first load - a plain
+  // `const` declared later in this same closure would still be in its temporal dead zone at
+  // that point and throw a ReferenceError.
+  const MULTISELECT_CONTROL_IDS = {
+    division: 'divisionMSControl',
+    district: 'districtMSControl',
+    upazila: 'upazilaMSControl',
+    thana: 'thanaMSControl'
+  };
+
+  // Report To candidates for the CREATE form's currently-selected Designation,
+  // fetched from Supabase once per Designation change (not per keystroke/per
+  // validation) and cached here so validateFieldInline/populateReportToSelect
+  // can consult it synchronously without a network round-trip each time. Declared
+  // up-front for the same reason as MULTISELECT_CONTROL_IDS above - referenced
+  // synchronously by the very first switchTab('create-user') call at the bottom
+  // of this file.
+  let currentCreateReportToCandidates = [];
+  // Same idea, for the Quick Edit modal.
+  let currentEditReportToCandidates = [];
+
   // Initialize UI components (event wiring only - no server data needed yet)
   initNavigation();
   initFormControls();
@@ -71,22 +96,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   initSettingsPanel();
   initModals();
 
-  // Load the live user list from the Google Sheet backend before showing any data-dependent
-  // view (Report To list, admin table, duplicate check all depend on this being populated).
-  await refreshUsersFromSheet();
-
-  // Highlight default navigation tab
+  // Highlight default navigation tab first - the Admin table's own data load
+  // is triggered by switchTab('admin-management') when that tab is opened,
+  // and the Create form only needs the (static, cheap) Report To candidate
+  // fetch, not the full user list - so there is no upfront full-list load.
   switchTab('create-user');
 
-  // Fetches the latest user list from the Google Sheet and surfaces a clear banner if the
-  // backend isn't reachable (e.g. SHEET_API_URL not configured yet) instead of failing silently.
-  async function refreshUsersFromSheet() {
+  // Fetches one page of users from Supabase (server-side filtered/paginated -
+  // see storage.fetchUsers/db-service.getUsers) and surfaces a clear banner
+  // if the backend isn't reachable (e.g. js/config.js not filled in yet)
+  // instead of failing silently.
+  async function refreshUsersFromSheet(filters = getAdminFilterValues(), page = storage.page) {
     try {
-      await storage.fetchUsers();
+      await storage.fetchUsers(filters, page);
       setBackendError('');
       return true;
     } catch (err) {
-      setBackendError(err.message || 'Failed to load data from the Google Sheet backend.');
+      setBackendError(err.message || 'Failed to load data from Supabase.');
       return false;
     }
   }
@@ -116,7 +142,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // `options.skipRefetch`: skip the Google Sheet re-fetch below - used right after a write
+  // `options.skipRefetch`: skip the Supabase re-fetch below - used right after a write
   // (create/update/toggle/reset) that already refreshed the cache, to avoid a redundant
   // network round-trip immediately after the user just triggered one.
   async function switchTab(viewId, options = {}) {
@@ -139,27 +165,26 @@ document.addEventListener('DOMContentLoaded', async () => {
       activeSec.classList.add('active');
     }
 
-    // Pull the latest data from the Google Sheet whenever a data-dependent view is opened,
-    // so changes made elsewhere (another session, or directly in the Sheet) show up here too.
-    if (!options.skipRefetch && (viewId === 'create-user' || viewId === 'admin-management')) {
-      if (viewId === 'admin-management') {
-        const tbody = document.getElementById('adminUserTableBody');
-        if (tbody) {
-          tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-muted">Loading users from Google Sheet...</td></tr>`;
-        }
-      }
-      await refreshUsersFromSheet();
-    }
-
-    // Refresh dynamic dropdowns or table when switching views
+    // Refresh dynamic dropdowns or table when switching views. Only the Admin
+    // table needs a Supabase round-trip (paginated/filtered - see
+    // refreshUsersFromSheet) - the Create form only needs the Report To
+    // candidate list for whatever Designation is currently selected, which
+    // is a much smaller, targeted query (see refreshReportToForDesignation).
     if (viewId === 'create-user') {
       populateRoleDropdown();
       populateDesignationDropdown();
       syncRoleWithDesignation();
-      refreshReportToForDesignation();
+      await refreshReportToForDesignation();
     } else if (viewId === 'admin-management') {
+      if (!options.skipRefetch) {
+        const tbody = document.getElementById('adminUserTableBody');
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-muted">Loading users...</td></tr>`;
+        }
+        populateAdminFilters();
+        await refreshUsersFromSheet(getAdminFilterValues(), 1);
+      }
       renderUserTable();
-      populateAdminFilters();
     } else if (viewId === 'admin-settings') {
       renderSettingsLists();
     }
@@ -272,22 +297,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     validateFieldInline('role');
   }
 
-  // Users eligible to be selected as "Report To" for a given target designation - active,
-  // and only from rows where Designation/Role actually match (ignores legacy/mismatched rows).
-  // `excludeId` lets the Quick Edit modal avoid offering a user as their own Report To.
-  function getValidReportToUsers(targetDesignation, excludeId = null) {
-    if (!targetDesignation) return [];
-    return storage.getUsers().filter(u =>
-      u.status === 'Active' &&
-      u.designation === u.role &&
-      u.designation === targetDesignation &&
-      u.id !== excludeId
-    );
+  // Synchronous lookup against whichever candidate cache is relevant - used by
+  // inline validation, which must stay synchronous to run on every keystroke/blur.
+  function getCachedReportToUsers(forEdit) {
+    return forEdit ? currentEditReportToCandidates : currentCreateReportToCandidates;
   }
 
   // Refreshes the create-form Report To field's enabled state, hint text, candidate list,
   // and clears any previously-picked value that's no longer valid for the new Designation.
-  function refreshReportToForDesignation() {
+  async function refreshReportToForDesignation() {
     const designation = document.getElementById('designation').value;
     const targetDesignation = REPORT_TO_TARGET_DESIGNATION[designation] || null;
     const searchInput = document.getElementById('reportToSearch');
@@ -303,6 +321,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       hiddenInput.value = '';
       searchInput.value = '';
       if (dropdownList) dropdownList.innerHTML = '';
+      currentCreateReportToCandidates = [];
     } else if (designation === 'FC') {
       // FC is the top of the hierarchy - no Report To.
       searchInput.disabled = true;
@@ -311,12 +330,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       hiddenInput.value = '';
       searchInput.value = '';
       if (dropdownList) dropdownList.innerHTML = '';
+      currentCreateReportToCandidates = [];
     } else {
       searchInput.disabled = false;
       searchInput.placeholder = 'Search reporting user by name...';
       if (hint) hint.textContent = `Select the ${targetDesignation} this ${designation} reports to`;
 
-      const candidateNames = getValidReportToUsers(targetDesignation).map(u => u.name);
+      currentCreateReportToCandidates = await storage.getReportToUsers(targetDesignation);
+      const candidateNames = currentCreateReportToCandidates.map(u => u.name);
       if (hiddenInput.value && !candidateNames.includes(hiddenInput.value)) {
         hiddenInput.value = '';
         searchInput.value = '';
@@ -635,7 +656,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     dropdownList.innerHTML = '';
     if (!targetDesignation) return; // no Designation chosen yet, or FC - nothing to list
 
-    const candidates = getValidReportToUsers(targetDesignation);
+    const candidates = getCachedReportToUsers(false);
 
     if (candidates.length === 0) {
       const empty = document.createElement('div');
@@ -746,16 +767,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // Some required fields are backed by a hidden input (dob, reportTo, and the multi-select
-  // location fields) - the visual (border/icon color) feedback needs to land on the control
-  // the user actually sees, not the hidden value holder.
-  const MULTISELECT_CONTROL_IDS = {
-    division: 'divisionMSControl',
-    district: 'districtMSControl',
-    upazila: 'upazilaMSControl',
-    thana: 'thanaMSControl'
-  };
-
   function getVisualTarget(fieldId, input) {
     if (fieldId === 'reportTo') return document.getElementById('reportToSearch');
     if (fieldId === 'dob') {
@@ -788,7 +799,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (designation) {
         const targetDesignation = REPORT_TO_TARGET_DESIGNATION[designation];
-        const validNames = getValidReportToUsers(targetDesignation).map(u => u.name);
+        const validNames = getCachedReportToUsers(false).map(u => u.name);
         if (input.value && !validNames.includes(input.value)) {
           errorElem.textContent = `Report To must be an existing, active ${targetDesignation}.`;
           markFieldValidity(visualTarget, false);
@@ -856,7 +867,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     return true;
   }
 
-  function validateForm() {
+  async function validateForm() {
     let isValid = true;
 
     const clearErrors = () => {
@@ -942,8 +953,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (!isValid) return false;
 
-    // Check Duplicate Mobile & NID
-    const dupCheck = storage.checkDuplicate(mobileVal, nidVal);
+    // Check Duplicate Mobile & NID - authoritative check against Supabase (not a local
+    // cache), since a full user list is no longer held in memory.
+    const dupCheck = await storage.checkDuplicate(mobileVal, nidVal);
     if (dupCheck.duplicate) {
       const warningBanner = document.getElementById('duplicateWarningBanner');
       if (warningBanner) {
@@ -968,20 +980,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       previewBtn.addEventListener('click', async () => {
         if (previewBtn.disabled) return;
 
-        // Refresh the cache from the Google Sheet first, so the duplicate-mobile/NID check
-        // below runs against the latest data instead of a possibly-stale local cache.
         previewBtn.disabled = true;
         previewBtn.classList.add('is-loading');
-        const refreshed = await refreshUsersFromSheet();
+        // Duplicate-mobile/NID checking now queries Supabase directly (see
+        // storage.checkDuplicate/validateForm), so there is no local cache to
+        // refresh first - this is itself part of what makes submission fast.
+        const formIsValid = await validateForm();
         previewBtn.disabled = false;
         previewBtn.classList.remove('is-loading');
 
-        if (!refreshed) {
-          showToast('Could not refresh data from Google Sheet - please check your connection and try again.', 'danger');
-          return;
-        }
-
-        if (!validateForm()) {
+        if (!formIsValid) {
           // Scroll to top or first error
           const firstError = document.querySelector('.error-message:not(:empty)');
           if (firstError) {
@@ -1011,9 +1019,17 @@ document.addEventListener('DOMContentLoaded', async () => {
           nidFront: activeImageBase64.nidFront,
           nidBack: activeImageBase64.nidBack
           // status/createdBy/createdDate/updatedBy/updatedDate are intentionally NOT set here -
-          // the Google Sheet backend (Code.gs) always stamps these itself at the moment the row
-          // is actually written, so Created Date reflects the true submission day/time even if
-          // there's a gap between clicking "Preview" and "Confirm & Submit".
+          // the database (see supabase/schema.sql triggers + db-service.js createUser) always
+          // stamps these itself at the moment the row is actually written, so Created Date
+          // reflects the true submission time even if there's a gap between clicking "Preview"
+          // and "Confirm & Submit".
+        };
+        // Raw File objects for the actual Storage upload (kept separate from the base64
+        // strings above, which are only used for the Preview modal's <img> thumbnails).
+        currentFormData._files = {
+          userPhoto: activeImageFiles.userPhoto,
+          nidFront: activeImageFiles.nidFront,
+          nidBack: activeImageFiles.nidBack
         };
 
         showPreviewModal(currentFormData);
@@ -1135,40 +1151,88 @@ document.addEventListener('DOMContentLoaded', async () => {
   /* ==========================================================================
      8. Admin Management Dashboard (Table, Search, Filter, Export)
      ========================================================================== */
+  // Debounces a function so it only runs `wait` ms after the last call - used on the
+  // search input so Supabase isn't queried on every keystroke (per the performance
+  // requirement: wait ~300-500ms after the user stops typing before searching).
+  function debounce(fn, wait) {
+    let timer = null;
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), wait);
+    };
+  }
+
+  // Reads every filter/search control into the shape db-service.getUsers() expects.
+  // Single source of truth for "what is currently filtered" - used by the table
+  // render, the pagination reload, and the Excel export (so export always matches
+  // what's on screen).
+  function getAdminFilterValues() {
+    return {
+      search: document.getElementById('adminSearchInput')?.value.trim() || '',
+      division: document.getElementById('filterDivision')?.value || '',
+      district: document.getElementById('filterDistrict')?.value || '',
+      upazila: document.getElementById('filterUpazila')?.value || '',
+      thana: document.getElementById('filterThana')?.value || '',
+      designation: document.getElementById('filterDesignation')?.value || '',
+      role: document.getElementById('filterRole')?.value || '',
+      status: document.getElementById('filterStatus')?.value || '',
+      fromDate: document.getElementById('filterFromDate')?.value || '',
+      toDate: document.getElementById('filterToDate')?.value || ''
+    };
+  }
+
+  // Re-queries Supabase (page 1, current filters) and re-renders - the single entry
+  // point every filter control/search input/pagination click funnels through.
+  async function reloadUserTable(page = 1) {
+    const tbody = document.getElementById('adminUserTableBody');
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-muted">Loading...</td></tr>`;
+    }
+    await refreshUsersFromSheet(getAdminFilterValues(), page);
+    renderUserTable();
+  }
+
   function initAdminDashboard() {
     const searchInput = document.getElementById('adminSearchInput');
     const btnExportExcel = document.getElementById('btnExportExcel');
     const btnResetFilters = document.getElementById('btnResetFilters');
+    const debouncedReload = debounce(() => reloadUserTable(1), 400);
 
     if (searchInput) {
-      searchInput.addEventListener('input', () => renderUserTable());
+      searchInput.addEventListener('input', debouncedReload);
     }
 
     if (btnResetFilters) {
       btnResetFilters.addEventListener('click', () => {
         searchInput.value = '';
         ['filterDivision', 'filterDistrict', 'filterUpazila', 'filterThana',
-         'filterDesignation', 'filterRole', 'filterReportTo', 'filterStatus',
+         'filterDesignation', 'filterRole', 'filterStatus',
          'filterFromDate', 'filterToDate'].forEach(id => {
           const select = document.getElementById(id);
           if (select) select.value = '';
         });
-        renderUserTable();
+        populateLocationFilterCascade();
+        reloadUserTable(1);
       });
     }
 
-    ['filterDivision', 'filterDistrict', 'filterUpazila', 'filterThana',
-     'filterDesignation', 'filterRole', 'filterReportTo', 'filterStatus',
-     'filterFromDate', 'filterToDate'].forEach(id => {
+    initLocationFilterCascade();
+
+    ['filterDesignation', 'filterRole', 'filterStatus', 'filterFromDate', 'filterToDate'].forEach(id => {
       const select = document.getElementById(id);
       if (select) {
-        select.addEventListener('change', () => renderUserTable());
+        select.addEventListener('change', () => reloadUserTable(1));
       }
     });
 
     if (btnExportExcel) {
       btnExportExcel.addEventListener('click', () => openExportOptionsModal());
     }
+
+    const btnPrevPage = document.getElementById('btnPrevPage');
+    const btnNextPage = document.getElementById('btnNextPage');
+    if (btnPrevPage) btnPrevPage.addEventListener('click', () => reloadUserTable(storage.page - 1));
+    if (btnNextPage) btnNextPage.addEventListener('click', () => reloadUserTable(storage.page + 1));
 
     const btnRefreshUsers = document.getElementById('btnRefreshUsers');
     if (btnRefreshUsers) {
@@ -1177,13 +1241,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         btnRefreshUsers.disabled = true;
         btnRefreshUsers.classList.add('is-loading');
 
-        const refreshed = await refreshUsersFromSheet();
+        const refreshed = await refreshUsersFromSheet(getAdminFilterValues(), storage.page);
         renderUserTable();
-        populateAdminFilters();
         if (refreshed) {
-          showToast('User list refreshed from Google Sheet.', 'success');
+          showToast('User list refreshed.', 'success');
         } else {
-          showToast('Failed to refresh from Google Sheet - showing last loaded data.', 'danger');
+          showToast('Failed to refresh - showing last loaded data.', 'danger');
         }
 
         btnRefreshUsers.disabled = false;
@@ -1192,10 +1255,61 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  // Division -> District -> Upazila -> Thana filter cascade, driven entirely by the
+  // static BD_LOCATIONS data (same source as the registration form) - no Supabase
+  // query involved, so changing a filter dropdown stays instant. Single-select
+  // (unlike the form's multi-select), since these are narrowing filters.
+  function initLocationFilterCascade() {
+    const divSelect = document.getElementById('filterDivision');
+    const distSelect = document.getElementById('filterDistrict');
+    const upzSelect = document.getElementById('filterUpazila');
+    const thanaSelect = document.getElementById('filterThana');
+    if (!divSelect || !distSelect || !upzSelect || !thanaSelect) return;
+
+    function fillSelect(select, options, placeholder) {
+      const cur = select.value;
+      select.innerHTML = `<option value="">${placeholder}</option>`;
+      options.forEach(o => select.innerHTML += `<option value="${o}">${o}</option>`);
+      select.value = options.includes(cur) ? cur : '';
+    }
+
+    divSelect.addEventListener('change', () => {
+      const distMap = BD_LOCATIONS[divSelect.value] || {};
+      fillSelect(distSelect, Object.keys(distMap).sort(), 'All Districts');
+      fillSelect(upzSelect, [], 'All Upazilas');
+      fillSelect(thanaSelect, [], 'All Thanas');
+      reloadUserTable(1);
+    });
+
+    distSelect.addEventListener('change', () => {
+      const upzMap = (BD_LOCATIONS[divSelect.value] || {})[distSelect.value] || {};
+      fillSelect(upzSelect, Object.keys(upzMap).sort(), 'All Upazilas');
+      fillSelect(thanaSelect, [], 'All Thanas');
+      reloadUserTable(1);
+    });
+
+    upzSelect.addEventListener('change', () => {
+      const thanas = ((BD_LOCATIONS[divSelect.value] || {})[distSelect.value] || {})[upzSelect.value] || [];
+      fillSelect(thanaSelect, thanas.slice().sort(), 'All Thanas');
+      reloadUserTable(1);
+    });
+
+    thanaSelect.addEventListener('change', () => reloadUserTable(1));
+  }
+
+  // Resets the District/Upazila/Thana filter dropdowns back to their "All ..." empty
+  // state (used by "Clear Filters") without needing initLocationFilterCascade's
+  // change-event machinery.
+  function populateLocationFilterCascade() {
+    ['filterDistrict', 'filterUpazila', 'filterThana'].forEach(id => {
+      const select = document.getElementById(id);
+      if (select) select.innerHTML = `<option value="">All ${id.replace('filter', '')}s</option>`;
+    });
+  }
+
   function populateAdminFilters() {
     const roles = storage.getRoles();
     const designations = storage.getDesignations();
-    const users = storage.getUsers();
 
     // Roles filter
     const roleSelect = document.getElementById('filterRole');
@@ -1215,7 +1329,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       desSelect.value = cur;
     }
 
-    // Division filter
+    // Division filter (static - same source as the registration form's dropdowns)
     const divSelect = document.getElementById('filterDivision');
     if (divSelect) {
       const cur = divSelect.value;
@@ -1225,59 +1339,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  function getFilteredUsers() {
-    let users = storage.getUsers();
-
-    const search = document.getElementById('adminSearchInput')?.value.toLowerCase().trim() || '';
-    const fDivision = document.getElementById('filterDivision')?.value || '';
-    const fDistrict = document.getElementById('filterDistrict')?.value || '';
-    const fUpazila = document.getElementById('filterUpazila')?.value || '';
-    const fThana = document.getElementById('filterThana')?.value || '';
-    const fDesignation = document.getElementById('filterDesignation')?.value || '';
-    const fRole = document.getElementById('filterRole')?.value || '';
-    const fStatus = document.getElementById('filterStatus')?.value || '';
-    const fFromDate = document.getElementById('filterFromDate')?.value || '';
-    const fToDate = document.getElementById('filterToDate')?.value || '';
-
-    return users.filter(u => {
-      // Global Search
-      if (search) {
-        const textStr = `${u.id} ${u.name} ${u.mobile} ${u.nid} ${toLocationDisplay(u.division)} ${toLocationDisplay(u.district)} ${toLocationDisplay(u.upazila)} ${toLocationDisplay(u.thana)} ${u.designation} ${u.role} ${u.reportTo}`.toLowerCase();
-        if (!textStr.includes(search)) return false;
-      }
-
-      // Location fields may hold multiple selections - match if the filter value is among them.
-      if (fDivision && !toLocationArray(u.division).includes(fDivision)) return false;
-      if (fDistrict && !toLocationArray(u.district).includes(fDistrict)) return false;
-      if (fUpazila && !toLocationArray(u.upazila).includes(fUpazila)) return false;
-      if (fThana && !toLocationArray(u.thana).includes(fThana)) return false;
-      if (fDesignation && u.designation !== fDesignation) return false;
-      if (fRole && u.role !== fRole) return false;
-      if (fStatus && u.status !== fStatus) return false;
-
-      // Date range filter, based on Created Date (stored as "yyyy-MM-dd HH:mm:ss" -
-      // comparing the first 10 chars works as plain string comparison against the
-      // <input type="date"> value, which is also "yyyy-MM-dd").
-      const createdDateOnly = u.createdDate ? u.createdDate.slice(0, 10) : '';
-      if (fFromDate && (!createdDateOnly || createdDateOnly < fFromDate)) return false;
-      if (fToDate && (!createdDateOnly || createdDateOnly > fToDate)) return false;
-
-      return true;
-    });
-  }
-
+  // Renders whatever page of results is currently cached in storage.users (already
+  // filtered/paginated server-side by the last reloadUserTable() call) plus the
+  // pagination bar. Does NOT itself query Supabase - see reloadUserTable() for that.
   function renderUserTable() {
     const tbody = document.getElementById('adminUserTableBody');
     const counterElem = document.getElementById('userCountBadge');
     if (!tbody) return;
 
-    const filteredUsers = getFilteredUsers();
+    const users = storage.getUsers();
 
     if (counterElem) {
-      counterElem.textContent = `${filteredUsers.length} User(s) Found`;
+      counterElem.textContent = `${storage.total} User(s) Found`;
     }
 
-    if (filteredUsers.length === 0) {
+    if (users.length === 0) {
       tbody.innerHTML = `
         <tr>
           <td colspan="10" class="text-center py-4 text-muted">
@@ -1285,11 +1361,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           </td>
         </tr>
       `;
+      renderPaginationBar();
       return;
     }
 
-    tbody.innerHTML = filteredUsers.map(u => {
-      const statusBadge = u.status === 'Active' 
+    tbody.innerHTML = users.map(u => {
+      const statusBadge = u.status === 'Active'
         ? `<span class="badge badge-active">Active</span>`
         : `<span class="badge badge-inactive">Inactive</span>`;
 
@@ -1298,7 +1375,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           <td><strong>${u.id}</strong></td>
           <td>
             <div class="user-cell">
-              <img src="${u.userPhoto}" class="user-avatar" alt="Avatar" />
+              <img src="${u.userPhoto}" class="user-avatar" alt="Avatar" loading="lazy" />
               <div>
                 <div class="font-bold">${u.name}</div>
                 <small class="text-muted">NID: ${u.nid}</small>
@@ -1327,16 +1404,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Attach Action Listeners
     tbody.querySelectorAll('.btn-view').forEach(btn => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const id = btn.getAttribute('data-id');
-        openUserDetailsModal(id);
+        await openUserDetailsModal(id);
       });
     });
 
     tbody.querySelectorAll('.btn-edit').forEach(btn => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const id = btn.getAttribute('data-id');
-        openUserEditModal(id);
+        await openUserEditModal(id);
       });
     });
 
@@ -1350,22 +1427,69 @@ document.addEventListener('DOMContentLoaded', async () => {
           renderUserTable();
           showToast('User status updated successfully.', 'success');
         } catch (err) {
-          showToast(err.message || 'Failed to update status in the Google Sheet.', 'danger');
+          showToast(err.message || 'Failed to update status.', 'danger');
           btn.disabled = false;
         }
       });
+    });
+
+    renderPaginationBar();
+  }
+
+  // Renders "« Previous | 1 2 3 ... N | Next »", capping the number of page buttons
+  // shown at once (a window around the current page) so this stays cheap and legible
+  // even with a large total page count.
+  function renderPaginationBar() {
+    const pagesContainer = document.getElementById('paginationPages');
+    const btnPrevPage = document.getElementById('btnPrevPage');
+    const btnNextPage = document.getElementById('btnNextPage');
+    if (!pagesContainer) return;
+
+    const current = storage.page;
+    const totalPages = storage.totalPages;
+
+    if (btnPrevPage) btnPrevPage.disabled = current <= 1;
+    if (btnNextPage) btnNextPage.disabled = current >= totalPages;
+
+    const windowSize = 2;
+    const pages = [];
+    for (let p = 1; p <= totalPages; p++) {
+      if (p === 1 || p === totalPages || (p >= current - windowSize && p <= current + windowSize)) {
+        pages.push(p);
+      } else if (pages[pages.length - 1] !== '…') {
+        pages.push('…');
+      }
+    }
+
+    pagesContainer.innerHTML = pages.map(p =>
+      p === '…'
+        ? `<span class="ellipsis">…</span>`
+        : `<button type="button" class="${p === current ? 'active' : ''}" data-page="${p}">${p}</button>`
+    ).join('');
+
+    pagesContainer.querySelectorAll('button[data-page]').forEach(btn => {
+      btn.addEventListener('click', () => reloadUserTable(parseInt(btn.getAttribute('data-page'), 10)));
     });
   }
 
   /* ==========================================================================
      9. Detail Modal & Edit Modal
      ========================================================================== */
-  function openUserDetailsModal(id) {
-    const u = storage.getUserById(id);
-    if (!u) return;
-
+  async function openUserDetailsModal(id) {
     const modal = document.getElementById('userDetailModal');
     const container = document.getElementById('userDetailModalContent');
+    if (!modal || !container) return;
+
+    container.innerHTML = `<p class="text-center py-4 text-muted">Loading details...</p>`;
+    modal.classList.add('open');
+
+    // NID Front/Back are private Storage objects - resolve them to short-lived signed
+    // URLs only when actually viewing a user's details (not on every table row).
+    const u = await storage.getUserDetailWithImages(id);
+    if (!u) {
+      container.innerHTML = `<p class="text-center py-4 text-danger">User not found.</p>`;
+      return;
+    }
 
     container.innerHTML = `
       <div class="user-detail-header">
@@ -1422,14 +1546,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         </div>
       </div>
     `;
-
-    modal.classList.add('open');
   }
 
   // Rebuilds the Quick Edit modal's Role (auto-synced) and Report To (filtered by the
   // currently-selected editDesignation) - same BP->Supervisor->FC rule as the create form.
   // Excludes the user being edited from their own Report To candidate list.
-  function refreshEditReportToOptions() {
+  async function refreshEditReportToOptions() {
     const editDesSelect = document.getElementById('editDesignation');
     const editRoleSelect = document.getElementById('editRole');
     const editReportToSelect = document.getElementById('editReportTo');
@@ -1444,12 +1566,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!targetDesignation) {
       editReportToSelect.innerHTML = '<option value="">-- Not Applicable (FC) --</option>';
       editReportToSelect.disabled = true;
+      currentEditReportToCandidates = [];
       return;
     }
 
     editReportToSelect.disabled = false;
     editReportToSelect.innerHTML = '<option value="">-- Select Report To --</option>';
-    getValidReportToUsers(targetDesignation, editingUserId).forEach(u => {
+    currentEditReportToCandidates = await storage.getReportToUsers(targetDesignation, editingUserId);
+    currentEditReportToCandidates.forEach(u => {
       const opt = document.createElement('option');
       opt.value = u.name;
       opt.textContent = u.name;
@@ -1461,7 +1585,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  function openUserEditModal(id) {
+  async function openUserEditModal(id) {
     const u = storage.getUserById(id);
     if (!u) return;
 
@@ -1481,7 +1605,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Role always mirrors Designation, and Report To options are rebuilt for it (editingUserId
     // is already set above, so this user is excluded from their own Report To candidates).
-    refreshEditReportToOptions();
+    await refreshEditReportToOptions();
 
     const editReportToSelect = document.getElementById('editReportTo');
     if (u.reportTo && Array.from(editReportToSelect.options).some(o => o.value === u.reportTo)) {
@@ -1506,27 +1630,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     return `${day}-${month}-${year}`;
   }
 
-  function initSettingsPanel() {
-    const btnResetAllData = document.getElementById('btnResetAllData');
-
-    if (btnResetAllData) {
-      btnResetAllData.addEventListener('click', async () => {
-        if (btnResetAllData.disabled) return;
-        if (!confirm('Are you sure you want to reset all data to default initial state? This clears the Google Sheet and re-seeds the sample records.')) return;
-
-        btnResetAllData.disabled = true;
-        try {
-          await storage.resetToDefaults();
-          renderSettingsLists();
-          renderUserTable();
-          showToast('Data reset to defaults successfully.', 'info');
-        } catch (err) {
-          showToast(err.message || 'Failed to reset data in the Google Sheet.', 'danger');
-        }
-        btnResetAllData.disabled = false;
-      });
-    }
-  }
+  // Note: the old "Reset All Data" (hard-wipe-and-reseed) feature was intentionally
+  // removed during the Supabase migration - it required an unauthenticated DELETE
+  // capability, and this app has no login/auth to restrict who could trigger it (the
+  // anon key is public by design). Restore it only alongside real authentication.
+  function initSettingsPanel() {}
 
   function renderSettingsLists() {
     const roleListContainer = document.getElementById('rolesConfigList');
@@ -1554,8 +1662,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   /* ==========================================================================
      11. Excel Export Functionality
      ========================================================================== */
-  // Role-based Excel export: one sheet/tab per role (BP, Supervisor, FC) instead of a
-  // single combined sheet, matching the 3-tab structure used in the Google Sheet backend.
+  // Role-based Excel export: one sheet/tab per role (BP, Supervisor, FC), matching the
+  // grouping the app has always used.
   const EXPORT_ROLE_ORDER = ['BP', 'Supervisor', 'FC'];
 
   // Required columns in order:
@@ -1584,9 +1692,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       u.role || '',
       u.reportTo || '',
       u.nid || '',
-      u.nidFront ? '[Base64 Image Attached]' : 'N/A',
-      u.nidBack ? '[Base64 Image Attached]' : 'N/A',
-      u.userPhoto ? '[Base64 Image Attached]' : 'N/A',
+      // NID Front/Back live in a PRIVATE Storage bucket - exporting a signed URL into a
+      // spreadsheet would bake in a link that expires and could be forwarded outside the
+      // app, so only presence is noted here (same non-leaking behavior as the old
+      // Base64-placeholder export). User Photo is public/low-sensitivity, so its
+      // permanent public URL is exported directly - genuinely useful, and doesn't expire.
+      u.nidFront ? '[On file - view in app]' : 'N/A',
+      u.nidBack ? '[On file - view in app]' : 'N/A',
+      u.userPhoto || 'N/A',
       u.status || 'Active',
       u.createdDate || ''
     ];
@@ -1606,7 +1719,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   // `exportFromDate`/`exportToDate` (each "yyyy-MM-dd", from the Export Options popup) and
   // `exportRole` ('' | 'BP' | 'Supervisor' | 'FC') narrow the export beyond whatever the
   // dashboard's own filters (search, location, its own From/To Date range, etc.) already
-  // produced via getFilteredUsers().
+  // apply. The export queries Supabase directly with the combined filter set - it never
+  // downloads the whole table into the browser just to filter it client-side.
   async function exportUsersToExcel(exportFromDate = '', exportToDate = '', exportRole = '') {
     const btnExportExcel = document.getElementById('btnExportExcel');
     if (btnExportExcel) {
@@ -1614,30 +1728,24 @@ document.addEventListener('DOMContentLoaded', async () => {
       btnExportExcel.classList.add('is-loading');
     }
 
-    // Pull the latest data from the Google Sheet first, so the export reflects what's
-    // actually stored there right now rather than a possibly-stale local cache.
-    const refreshed = await refreshUsersFromSheet();
-    if (refreshed) {
-      renderUserTable();
-      populateAdminFilters();
-    } else {
-      showToast('Could not refresh from Google Sheet - exporting last loaded data.', 'warning');
-    }
+    const exportFilters = {
+      ...getAdminFilterValues(),
+      // Export Options popup values win over the dashboard's own From/To Date if both are set.
+      fromDate: exportFromDate || getAdminFilterValues().fromDate,
+      toDate: exportToDate || getAdminFilterValues().toDate,
+      role: exportRole || getAdminFilterValues().role
+    };
 
-    let users = getFilteredUsers(); // already honors the dashboard's own filters, incl. its From/To Date
-
-    // Export Options popup selections narrow further, on top of the dashboard filters.
-    if (exportFromDate || exportToDate) {
-      users = users.filter(u => {
-        const createdDateOnly = u.createdDate ? u.createdDate.slice(0, 10) : '';
-        if (!createdDateOnly) return false;
-        if (exportFromDate && createdDateOnly < exportFromDate) return false;
-        if (exportToDate && createdDateOnly > exportToDate) return false;
-        return true;
-      });
-    }
-    if (exportRole) {
-      users = users.filter(u => u.role === exportRole);
+    let users;
+    try {
+      users = await dbService.getAllUsersForExport(exportFilters);
+    } catch (err) {
+      showToast(err.message || 'Failed to load data for export.', 'danger');
+      if (btnExportExcel) {
+        btnExportExcel.disabled = false;
+        btnExportExcel.classList.remove('is-loading');
+      }
+      return;
     }
 
     if (btnExportExcel) {
@@ -1761,16 +1869,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         btnConfirmSubmit.classList.add('is-loading');
 
         try {
-          // Writes to the Google Sheet via the Apps Script Web App - the age check runs
-          // again server-side (Code.gs) as a defense-in-depth guard against form bypasses.
-          const savedUser = await storage.addUser(currentFormData);
+          // Inserts directly into Supabase and gets the new row straight back - no full
+          // list reload. storage.addUser() already prepends the new record into the
+          // current page's in-memory cache, so switchTab below just re-renders from it.
+          const savedUser = await storage.addUser(currentFormData, currentFormData._files);
           previewModal.classList.remove('open');
           resetRegistrationForm();
-          // Cache was just refreshed inside storage.addUser() - skip switchTab's own refetch.
           switchTab('admin-management', { skipRefetch: true });
           showToast(`User ${savedUser.id} created successfully!`, 'success');
         } catch (err) {
-          showToast(err.message || 'Failed to create user in the Google Sheet.', 'danger');
+          showToast(err.message || 'Failed to create user.', 'danger');
         }
 
         btnConfirmSubmit.disabled = false;
@@ -1833,8 +1941,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           return;
         }
 
-        // Duplicate mobile check excluding current user
-        const dupCheck = storage.checkDuplicate(updatedMobile, null, editingUserId);
+        // Duplicate mobile check excluding current user - authoritative query against
+        // Supabase, not a local cache.
+        const dupCheck = await storage.checkDuplicate(updatedMobile, null, editingUserId);
         if (dupCheck.duplicate && dupCheck.field === 'Mobile Number') {
           alert(dupCheck.message);
           return;
@@ -1848,13 +1957,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         // Report To hierarchy rule: FC must have none; BP/Supervisor must pick a valid,
-        // matching-hierarchy active user (the Report To <select> only offers valid ones,
-        // this re-checks in case the dropdown state went stale).
+        // matching-hierarchy active user (the Report To <select> only offers valid ones -
+        // refreshEditReportToOptions() populated currentEditReportToCandidates for the
+        // currently-selected Designation - this re-checks in case the dropdown went stale).
         const targetDesignation = REPORT_TO_TARGET_DESIGNATION[updatedDesignation] || null;
         if (!targetDesignation) {
           updatedReportTo = ''; // FC - enforce empty regardless of the select's current state
         } else {
-          const validNames = getValidReportToUsers(targetDesignation, editingUserId).map(u => u.name);
+          const validNames = getCachedReportToUsers(true).map(u => u.name);
           if (!updatedReportTo || !validNames.includes(updatedReportTo)) {
             alert(`Please select a valid ${targetDesignation} to report to.`);
             return;
@@ -1875,7 +1985,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           renderUserTable();
           showToast('User details updated successfully.', 'success');
         } catch (err) {
-          alert(err.message || 'Failed to update user in the Google Sheet.');
+          alert(err.message || 'Failed to update user.');
         }
         btnSaveEdit.disabled = false;
       });
@@ -1884,8 +1994,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Designation change inside the Quick Edit modal -> keep Role/Report To in sync too.
     const editDesignationSelect = document.getElementById('editDesignation');
     if (editDesignationSelect) {
-      editDesignationSelect.addEventListener('change', () => {
-        refreshEditReportToOptions();
+      editDesignationSelect.addEventListener('change', async () => {
+        await refreshEditReportToOptions();
       });
     }
 
